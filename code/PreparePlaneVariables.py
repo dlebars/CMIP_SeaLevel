@@ -24,7 +24,7 @@ import mod_trend_picontrol as pic
 verbose = True
 VAR = 'ph' # 'zos', 'ps', 'uas', 'vas', 'tos', 'mlotst', 'ua', 'va', 'o2os', 
                #'phos', 'aragos', 'ph', 'os'
-VAR_type = '3dsurf' # 2d for most variables, use 3dbott or 3dsurf to select surface or 
+VAR_type = '3dbott' # 2d for most variables, use 3dbott or 3dsurf to select surface or 
            #bottom fields for 3d variables.
 MIP = 'cmip6' # cmip5 or cmip6
 # EXP available:
@@ -100,7 +100,7 @@ ds_out = xr.Dataset({'lat': (['lat'], mask_ds.lat.data),
 print('Model used:')
 print(Model)
 
-for i in range(4,len(Model)):
+for i in range(len(Model)):
     print(f'####### Working on model {i}, {Model.iloc[i]}  ######################')
     if MIP == 'cmip6':
         loc_variant = ModelList[f'{EXP}_Variant'].iloc[i]
@@ -144,11 +144,28 @@ for i in range(4,len(Model)):
             y_ds = y_ds.rename({'olevel':'plev'})
 
     if VAR_type == '3dsurf':
-        if VAR in ['ua', 'va']:
-            y_ds = y_ds.isel(plev=0)
-        elif VAR in ['ph', 'os']:
-            y_ds = y_ds.isel(plev=0)
-    
+        y_ds = y_ds.isel(plev=0)
+    elif VAR_type == '3dbott':
+        # In this case we also compute the depth of the deepest grid cell:
+        # Boolean mask of valid ocean cells
+        valid = y_ds[VAR].isel(time=0).notnull()
+        
+        # Index along 'plev' of the last True value per (lat, lon)
+        # Note: argmax on reversed boolean gives offset from the end
+        n_z = y_ds.sizes['plev']
+        last_valid_idx = (n_z - 1) - valid.isel(plev=slice(None, None, -1)).argmax(dim='plev')
+        
+        # Map index to plev coordinate values (if 'plev' is a 1D coordinate)
+        bottom_depth_2d = y_ds['plev'].isel(plev=last_valid_idx.compute())
+        
+        # Mask out columns that were all-NaN (land)
+        bottom_depth_2d = bottom_depth_2d.where(valid.any(dim='plev').compute())
+
+        # Propagate the last valid value downward along 'plev' and select 
+        # the deepest level
+        filled_plev = y_ds.ffill(dim='plev')
+        y_ds = filled_plev.isel(plev=-1)
+
     # Build array of years
     # For piControl it is read from input data since models use different time 
     #references.
@@ -250,6 +267,9 @@ for i in range(4,len(Model)):
     # Regrid to the reference 1*1 degree grid
     reg_da = regridder(da_full)
 
+    if VAR_type == '3dbott':
+        bottom_depth_2d_reg = regridder(bottom_depth_2d)
+
     if VAR=='zos':
         # Mask problematic regions here
         if Model.iloc[i] in ['MIROC5', 'GFDL-ESM2M', 'GFDL-CM3','GISS-E2-R', 
@@ -331,8 +351,13 @@ for i in range(4,len(Model)):
             'This dataset was detrended using piControl trend')
         MAT_Corrected_reg.attrs['branching_method'] = branching_method
         MAT_Corrected_reg.attrs['detrending_order'] = f'{trend_order}'
+
+    if VAR_type == '3dbott':
+        MAT_OUT_ds = xr.Dataset({f'CorrectedReggrided_{VAR}': MAT_Corrected_reg,
+                                'DepthBottomCell': bottom_depth_2d_reg})
+    else:
+        MAT_OUT_ds = xr.Dataset({f'CorrectedReggrided_{VAR}': MAT_Corrected_reg})
     
-    MAT_OUT_ds = xr.Dataset({f'CorrectedReggrided_{VAR}': MAT_Corrected_reg})
     MAT_OUT_ds.attrs['emission_scenario'] = EXP
     
     script_name = os.path.basename(__file__)
@@ -341,7 +366,10 @@ for i in range(4,len(Model)):
         name_output = (f'{dir_outputs}{MIP}_{VAR}_{EXP}_{Model.iloc[i]}_' + 
                        f'{loc_variant}_{year_min}_{year_max-1}.nc')
     else:
-        name_output = f'{dir_outputs}{MIP}_{VAR}_{EXP}_{Model.iloc[i]}_{year_min}_{year_max-1}.nc'
+        if VAR_type == '3dbott':
+            name_output = f'{dir_outputs}{MIP}_{VAR}_{VAR_type}_{EXP}_{Model.iloc[i]}_{year_min}_{year_max-1}.nc'
+        else:
+            name_output = f'{dir_outputs}{MIP}_{VAR}_{EXP}_{Model.iloc[i]}_{year_min}_{year_max-1}.nc'
 
     loc.export2netcdf(MAT_OUT_ds, name_output, script_name)
 
